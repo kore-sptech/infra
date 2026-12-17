@@ -52,6 +52,35 @@ function check_terraform() {
   fi
 }
 
+function wait_for_application() {
+  local base_url="$1"
+  local endpoint status
+  local deadline=$((SECONDS + 1800))
+
+  if ! command -v curl &> /dev/null; then
+    echo -e "${RED}Erro: curl é necessário para verificar a aplicação.${NC}"
+    return 1
+  fi
+
+  for endpoint in /health / /api/v3/api-docs /notification/v3/api-docs; do
+    status="000"
+    echo -e "${BLUE}Aguardando HTTP 200 em ${base_url}${endpoint}...${NC}"
+    while (( SECONDS < deadline )); do
+      status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "${base_url}${endpoint}" || true)
+      if [ "$status" = "200" ]; then
+        break
+      fi
+      sleep 10
+    done
+
+    if [ "$status" != "200" ]; then
+      echo -e "${RED}A aplicação não ficou pronta em ${base_url}${endpoint} após 30 minutos.${NC}"
+      echo -e "Consulte /var/log/kore-backend-bootstrap.log e /var/log/kore-proxy-bootstrap.log nas instâncias."
+      return 1
+    fi
+  done
+}
+
 function update_creds() {
   print_banner
   echo -e "${YELLOW}Cole abaixo o bloco de credenciais copiado da AWS Academy (AWS Details):${NC}"
@@ -153,6 +182,7 @@ case "$1" in
     echo -e "${GREEN}Iniciando provisionamento na AWS...${NC}\n"
     terraform init
     terraform apply -auto-approve
+    wait_for_application "$(terraform output -raw url_frontend)"
     echo ""
     echo -e "${GREEN}✔ Infraestrutura criada com sucesso!${NC}"
     echo -e "${BLUE}Acesse os endpoints abaixo:${NC}\n"

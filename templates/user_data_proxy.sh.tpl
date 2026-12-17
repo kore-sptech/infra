@@ -1,14 +1,43 @@
 #!/bin/bash
-set -e
+set -Eeuo pipefail
+exec > >(tee -a /var/log/kore-proxy-bootstrap.log) 2>&1
+trap 'status=$?; echo "Bootstrap do proxy falhou na linha $${LINENO} (status $${status})." >&2; exit "$${status}"' ERR
+
+retry() {
+  local attempt=1
+  until "$@"; do
+    if [ "$attempt" -ge 5 ]; then
+      return 1
+    fi
+    sleep "$((attempt * 10))"
+    attempt=$((attempt + 1))
+  done
+}
+
+wait_for_frontend() {
+  local port="$1"
+  local attempt status
+  for ((attempt = 1; attempt <= 60; attempt++)); do
+    status="$(curl -sS -o /dev/null -w '%%{http_code}' --connect-timeout 3 --max-time 5 "http://127.0.0.1:$port/" || true)"
+    if [ "$status" = "200" ]; then
+      return 0
+    fi
+    sleep 5
+  done
+  echo "Frontend na porta $port não ficou pronto após 5 minutos." >&2
+  return 1
+}
 
 # Atualizacao do sistema e instalacao do Nginx e utilitarios
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y ca-certificates curl gnupg lsb-release nginx jq
+retry apt-get update -y
+retry apt-get install -y ca-certificates curl gnupg lsb-release nginx
 
 # Instalacao do Docker e Docker Compose
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+retry curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.gpg
+gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.gpg
+rm -f /tmp/docker.gpg
 chmod a+r /etc/apt/keyrings/docker.gpg
 
 echo \
@@ -16,8 +45,9 @@ echo \
   "$(. /etc/os-release && echo "$VERSION_CODENAME")" stable" | \
   tee /etc/apt/sources.list.d/docker.list > /dev/null
 
-apt-get update -y
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+retry apt-get update -y
+retry apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
 usermod -aG docker ubuntu
 
 # Aplicar configuracao do Nginx
@@ -33,6 +63,8 @@ EOF
 
 chown -R ubuntu:ubuntu /home/ubuntu/app
 cd /home/ubuntu/app
+docker compose config -q
+retry docker compose pull
 docker compose up -d
 
 # Pagina de fallback usada quando o container do frontend ainda nao subiu
@@ -54,5 +86,8 @@ EOF
 nginx -t
 systemctl restart nginx
 systemctl enable nginx
+
+wait_for_frontend "${frontend_port}"
+wait_for_frontend "${frontend_port_2}"
 
 echo "Proxy configurado com sucesso!" > /tmp/user_data_finished.log

@@ -71,6 +71,14 @@ O Terraform criará:
 
 No final, você receberá a saída com o **IP Público**, **URL do Frontend**, **URL da API** e os comandos SSH.
 
+No primeiro boot do backend, se `backend_env` não fornecer `JWT_SECRET`, o script gera uma chave aleatória e a grava com permissão restrita em `/home/ubuntu/app/.env`. Os serviços principal e de notificações compartilham essa chave para assinar e validar tokens.
+
+O bootstrap valida a configuração do Docker Compose, baixa as imagens com tentativas limitadas, aguarda MySQL/RabbitMQ/Redis saudáveis e executa o `DatabaseSeeder` uma única vez em um container temporário, sem portas publicadas. Só depois inicia as APIs de produção e aguarda seus healthchecks. O perfil `dev` é usado exclusivamente nesse container isolado; os serviços públicos continuam sem esse perfil.
+
+O `terraform apply` aguarda o frontend, a API principal e o serviço de notificações responderem HTTP 200. O comando recomendado `./infra.sh up` também repete essa verificação inclusive quando o Terraform não precisa alterar recursos existentes. Se a inicialização falhar, consulte `/var/log/kore-backend-bootstrap.log` ou `/var/log/kore-proxy-bootstrap.log` via SSH.
+
+O `user_data` da EC2 é executado no primeiro boot. Em instâncias existentes, `./infra.sh up` verifica a saúde, mas não recria o backend automaticamente, evitando apagar o volume MySQL que fica no disco raiz. Recriar essa instância exige backup/migração prévia dos dados; um `terraform destroy` remove o banco local da EC2.
+
 ---
 
 ### 3. Verificar status e IPs

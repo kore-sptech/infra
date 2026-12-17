@@ -47,11 +47,11 @@ resource "aws_instance" "backend" {
     backend_docker_compose = templatefile("${path.module}/templates/docker-compose-backend.yml.tpl", {
       image_main         = var.image_main
       image_notification = var.image_notification
-      rabbitmq_user      = var.rabbitmq_user
-      rabbitmq_password  = var.rabbitmq_password
+      rabbitmq_user      = jsonencode(var.rabbitmq_user)
+      rabbitmq_password  = jsonencode(var.rabbitmq_password)
     }),
-    backend_env_file     = join("\n", [for k, v in var.backend_env : "${k}=${v}"])
-    backend_aws_env_file = join("\n", [for k, v in local.backend_aws_env : "${k}=${v}"])
+    backend_env_file     = join("\n", [for k, v in var.backend_env : "${k}='${replace(v, "'", "\\'")}'"])
+    backend_aws_env_file = join("\n", [for k, v in local.backend_aws_env : "${k}='${replace(v, "'", "\\'")}'"])
   })
 
   # Garante que o NAT Gateway esteja pronto para a instancia conseguir acessar a internet
@@ -100,6 +100,8 @@ resource "aws_instance" "proxy" {
       frontend_port_2  = var.frontend_port_2
     }),
     backend_private_ip = aws_instance.backend.private_ip
+    frontend_port      = var.frontend_port
+    frontend_port_2    = var.frontend_port_2
   })
 
   depends_on = [
@@ -111,5 +113,48 @@ resource "aws_instance" "proxy" {
   tags = {
     Name = "${var.project_name}-proxy-server-01"
     Role = "Reverse-Proxy-Frontend"
+  }
+}
+
+resource "terraform_data" "application_readiness" {
+  triggers_replace = [
+    aws_instance.backend.id,
+    aws_instance.proxy.id
+  ]
+
+  depends_on = [
+    aws_instance.backend,
+    aws_instance.proxy
+  ]
+
+  provisioner "local-exec" {
+    interpreter = ["/bin/bash", "-c"]
+    command     = <<-EOT
+      set -euo pipefail
+      if ! command -v curl >/dev/null 2>&1; then
+        echo "curl é necessário para verificar os endpoints da aplicação." >&2
+        exit 1
+      fi
+
+      base_url="http://${aws_instance.proxy.public_ip}"
+      deadline=$((SECONDS + 1800))
+      for endpoint in /health / /api/v3/api-docs /notification/v3/api-docs; do
+        status="000"
+        echo "Aguardando HTTP 200 em $${base_url}$${endpoint}..."
+        while (( SECONDS < deadline )); do
+          status="$(curl -sS -o /dev/null -w '%%{http_code}' --connect-timeout 5 --max-time 10 "$${base_url}$${endpoint}" || true)"
+          if [[ "$${status}" == "200" ]]; then
+            break
+          fi
+          sleep 10
+        done
+
+        if [[ "$${status}" != "200" ]]; then
+          echo "A aplicação não ficou pronta em $${base_url}$${endpoint} após 30 minutos." >&2
+          exit 1
+        fi
+      done
+      echo "Frontend, API principal e serviço de notificações respondem HTTP 200."
+    EOT
   }
 }
